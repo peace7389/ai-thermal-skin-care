@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% set active = 'home' %}
+{% block title %}실시간 측정 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+  <!-- Top chips -->
+  <div class="chips">
+    <div class="chip">
+      <div>
+        <div class="val" id="chipTemp">--°C</div>
+        <div class="sub">Temperature</div>
+      </div>
+    </div>
+    <div class="chip">
+      <div>
+        <div class="val" id="chipHum">45%</div>
+        <div class="sub">Humidity Level</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Gauge -->
+  <div class="gauge-wrap">
+  <svg class="gauge" viewBox="0 0 300 300" role="img" aria-label="temperature gauge">
+    <defs>
+      <linearGradient id="grad1" x1="0%" y1="0%" x2="100%" y2="0%">
+        <stop offset="0%" stop-color="#7be2ff"/>
+        <stop offset="100%" stop-color="#6f82ff"/>
+      </linearGradient>
+    </defs>
+
+    <!-- background ring -->
+    <circle cx="150" cy="150" r="100" class="bg-ring"/>
+
+    <!-- 🔽 Add this: dark center disk so white number is visible -->
+    <circle cx="150" cy="150" r="85" fill="#0b0f19"/>
+
+    <!-- progress arc -->
+    <g transform="translate(150,150) rotate(-225)">
+      <circle id="arc" r="100" cx="0" cy="0" class="arc"
+              stroke-dasharray="628.318" stroke-dashoffset="628.318"/>
+    </g>
+  </svg>
+
+  <div class="gauge-center">
+    <div class="val" id="gaugeVal" style="color:#fff">--</div>
+    <div class="label">°C</div>
+  </div>
+</div>
+
+  <!-- Tiles -->
+  <div class="tiles">
+    <div class="tile tile1">
+      <div class="switch" id="logSwitch"><i></i></div>
+      <h4>Logger</h4>
+      <div class="big" id="tile1Val">OFF</div>
+      <div class="label">mlx90614_test.py</div>
+    </div>
+    <div class="tile tile2">
+      <div class="switch" id="camSwitch"><i></i></div>
+      <h4>Camera</h4>
+      <div class="big" id="tile2Val">Idle</div>
+      <div class="label">Tap to capture</div>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body_extra %}
+<script>
+const MIN_C=10, MAX_C=50, KEEP=300;
+let ofs=-1;
+const arc=document.getElementById('arc'), CIRC=2*Math.PI*100;
+arc.setAttribute('stroke-dasharray', CIRC.toFixed(3));
+const gaugeVal=document.getElementById('gaugeVal'), chipTemp=document.getElementById('chipTemp');
+
+function setGauge(t){
+  const x=Math.max(MIN_C, Math.min(MAX_C, t));
+  const pct=(x-MIN_C)/(MAX_C-MIN_C);
+  arc.setAttribute('stroke-dashoffset', ((1-pct)*CIRC).toFixed(2));
+  gaugeVal.textContent=t.toFixed(2);
+  chipTemp.textContent=t.toFixed(2)+'°C';
+}
+async function tick(){
+  try{
+    const r=await fetch(`/chart-tail?ofs=${ofs}&max_points=${KEEP}&nocache=${Date.now()}`);
+    if(!r.ok) return; const j=await r.json(); ofs=j.ofs;
+    if(!j.points?.length) return;
+    const last=j.points[j.points.length-1];
+    setGauge(last.obj ?? last.amb);
+  }catch(_){}
+}
+tick(); setInterval(tick,1000);
+
+// tiles (optional behaviour)
+document.getElementById('logSwitch').addEventListener('click', async ()=>{
+  const sw=document.getElementById('logSwitch'); const on=!sw.classList.contains('on');
+  if(on){ try{ await fetch('/run-mlx',{method:'POST'}); sw.classList.add('on'); document.getElementById('tile1Val').textContent='ON'; }catch{} }
+  else { sw.classList.remove('on'); document.getElementById('tile1Val').textContent='OFF'; }
+});
+document.getElementById('camSwitch').addEventListener('click', async ()=>{
+  const sw=document.getElementById('camSwitch'); const on=!sw.classList.contains('on');
+  if(on){ const r=await fetch('/take-photo'); sw.classList.add('on'); document.getElementById('tile2Val').textContent=r.ok?'Captured':'No camera'; setTimeout(()=>{sw.classList.remove('on'); document.getElementById('tile2Val').textContent='Idle';},1500); }
+  else{ sw.classList.remove('on'); document.getElementById('tile2Val').textContent='Idle'; }
+});
+</script>
+{% endblock %}

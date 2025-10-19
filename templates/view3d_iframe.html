@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}3D 모델 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+<div class="page-pad">
+  <h1 class="page-title">💠 3D 모델</h1>
+  <div class="card">
+    <!-- iframe으로 /viewer 페이지 불러오기 -->
+    <iframe src="http://192.9.81.162:8047/viewer"
+            style="width:100%; height:800px; border:none; border-radius:12px;"
+            allowfullscreen>
+    </iframe>
+  </div>
+</div>
+{% endblock %}

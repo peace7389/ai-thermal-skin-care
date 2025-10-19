@@ -1,0 +1,226 @@
+{% extends "base.html" %}
+{% set active = 'cool' %}
+{% block title %}냉온 제어 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+  <!-- Chips: show current control mode + target -->
+  <div class="chips">
+    <div class="chip">
+      <div>
+        <div class="val" id="chipTarget">--.-°C</div>
+        <div class="sub">Target</div>
+      </div>
+    </div>
+    <div class="chip">
+      <div>
+        <div class="val" id="chipMode">Target</div>
+        <div class="sub">Mode</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tiles" style="grid-template-columns:1fr;">
+    <!-- Target Temperature & Mode -->
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">Target Temperature</h4>
+
+      <!-- big number + slider -->
+      <div style="display:flex;align-items:center;gap:14px; margin:8px 0 12px 0;">
+        <input id="targetC" type="number" step="0.1" min="10" max="45"
+               style="width:120px;padding:10px;border:1px solid #e5e7eb;border-radius:10px;font-weight:700;text-align:center;">
+        <div style="flex:1;">
+          <input id="targetSlider" type="range" min="10" max="45" step="0.1"
+                 style="width:100%;">
+          <div class="sub" style="display:flex;justify-content:space-between;">
+            <span>10°C</span><span>45°C</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- mode + deadband -->
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div>
+          <label class="sub" for="modeSel">Mode</label>
+          <select id="modeSel" style="width:100%;padding:10px;border:1px solid #e5e7eb;border-radius:10px;">
+            <option value="cool">Cool</option>
+            <option value="heat">Heat</option>
+            <option value="auto" selected>Auto</option>
+          </select>
+        </div>
+        <div>
+          <label class="sub" for="deadbandC">Deadband (±°C)</label>
+          <input id="deadbandC" type="number" step="0.1" min="0" max="5" value="0.5"
+                 style="width:100%;padding:10px;border:1px solid #e5e7eb;border-radius:10px;">
+        </div>
+      </div>
+
+      <button id="btnSaveTarget"
+              style="margin-top:12px;padding:12px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">
+        Save Target
+      </button>
+      <div id="saveStatus" class="sub" style="margin-top:6px;"></div>
+    </div>
+
+    <!-- History line chart (unchanged look) -->
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">Temperature History</h4>
+      <canvas id="tempChart" height="260"></canvas>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body_extra %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+/* ------- UI bindings ------- */
+const targetC      = document.getElementById('targetC');
+const targetSlider = document.getElementById('targetSlider');
+const deadbandC    = document.getElementById('deadbandC');
+const modeSel      = document.getElementById('modeSel');
+const chipTarget   = document.getElementById('chipTarget');
+const chipMode     = document.getElementById('chipMode');
+const saveStatus   = document.getElementById('saveStatus');
+
+function syncSliderToBox(){ targetC.value = Number(targetSlider.value).toFixed(1); }
+function syncBoxToSlider(){ targetSlider.value = Number(targetC.value); }
+targetSlider.addEventListener('input', syncSliderToBox);
+targetC.addEventListener('input', syncBoxToSlider);
+
+/* ------- Load current config ------- */
+async function refresh(){
+  const r = await fetch('/get'); const cfg = await r.json();
+
+  const t  = Number(cfg.target_c ?? 26.0);
+  const db = Number(cfg.deadband_c ?? 0.5);
+  const md = (cfg.mode ?? 'auto');   // 'cool' | 'heat' | 'auto'
+  targetSlider.value = t;  targetC.value = t.toFixed(1);
+  deadbandC.value    = db.toFixed(1);
+  modeSel.value      = md;
+
+  chipTarget.textContent = t.toFixed(1) + '°C';
+  chipMode.textContent   = (md==='auto'?'Auto':(md==='cool'?'Cool':'Heat')) + ' (' + db.toFixed(1) + '°C)';
+}
+
+/* ------- Save target control config ------- */
+document.getElementById('btnSaveTarget').onclick = async () => {
+  const payload = {
+    mode:       modeSel.value,             // 'cool' | 'heat' | 'auto'
+    target_c:   Number(targetC.value),
+    deadband_c: Number(deadbandC.value),
+    control:    'target'                   // mark schema type for the daemon
+  };
+  const r = await fetch('/set', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const j = await r.json();
+  saveStatus.textContent = '✅ Saved: ' + JSON.stringify(j);
+  chipTarget.textContent = (j.target_c ?? payload.target_c).toFixed(1) + '°C';
+  chipMode.textContent   = (j.mode ?? payload.mode) + ' (' + (j.deadband_c ?? payload.deadband_c).toFixed(1) + '°C)';
+};
+
+/* ------- History chart (same style) ------- */
+const ctx = document.getElementById('tempChart').getContext('2d');
+const chart = new Chart(ctx,{
+  type:'line',
+  data:{ labels:[], datasets:[{ label:'Temperature (°C)', data:[], borderColor:'#2563eb', tension:.3 }]},
+  options:{ animation:false, plugins:{ legend:{ display:true } } }
+});
+
+let ofs=-1;
+async function step(){
+  try{
+    const r=await fetch(`/chart-tail?ofs=${ofs}&nocache=${Date.now()}`);
+    if(!r.ok) return; const j=await r.json(); ofs=j.ofs;
+    if(!Array.isArray(j.points)) return;
+    for(const p of j.points){
+      chart.data.labels.push(p.ts);
+      chart.data.datasets[0].data.push(p.obj ?? p.amb);
+      if(chart.data.labels.length>300){ chart.data.labels.shift(); chart.data.datasets[0].data.shift(); }
+    }
+    chart.update('none');
+  }catch(_){}
+}
+
+refresh(); step(); setInterval(step, 1000);
+</script>
+{% endblock %}
+
+
+
+<!-- {% extends "base.html" %}
+{% set active = 'cool' %}
+{% block title %}냉온 제어 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+  <div class="chips">
+    <div class="chip"><div><div class="val">❄️🔥</div><div class="sub">Cooling / Heating</div></div></div>
+    <div class="chip"><div><div class="val" id="chipMode">Preset</div><div class="sub">Mode</div></div></div>
+  </div>
+
+  <div class="tiles" style="grid-template-columns:1fr;">
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">Quick Preset</h4>
+      <select id="level" style="width:100%;padding:10px;border:1px solid #e5e7eb;border-radius:10px;">
+        <option value="gentle">Gentle (ON 0.5s / OFF 2.5s)</option>
+        <option value="normal" selected>Normal (ON 1.0s / OFF 2.0s)</option>
+        <option value="strong">Strong (ON 1.5s / OFF 1.5s)</option>
+        <option value="max">Max (ON 2.0s / OFF 1.0s)</option>
+      </select>
+      <button id="btnPreset" style="margin-top:12px;padding:12px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">Apply Preset</button>
+      <div id="presetStatus" class="sub" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">Custom Timing</h4>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <input type="number" id="on_s" min="0" step="0.1" value="1.0" placeholder="ON seconds"
+               style="padding:10px;border:1px solid #e5e7eb;border-radius:10px;">
+        <input type="number" id="off_s" min="0" step="0.1" value="2.0" placeholder="OFF seconds"
+               style="padding:10px;border:1px solid #e5e7eb;border-radius:10px;">
+      </div>
+      <button id="btnCustom" style="margin-top:12px;padding:12px;border:none;border-radius:10px;background:#2563eb;color:#fff;font-weight:600;cursor:pointer;">Save Custom</button>
+      <div id="customStatus" class="sub" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">Temperature History</h4>
+      <canvas id="tempChart" height="260"></canvas>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body_extra %}
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+<script>
+function presetValues(k){return ({gentle:{on_s:0.5,off_s:2.5},normal:{on_s:1.0,off_s:2.0},strong:{on_s:1.5,off_s:1.5},max:{on_s:2.0,off_s:1.0}})[k]}
+
+async function refresh(){
+  const r=await fetch('/get'); const j=await r.json();
+  on_s.value=j.on_s; off_s.value=j.off_s;
+}
+document.getElementById('btnPreset').onclick=async()=>{
+  const v=presetValues(level.value);
+  const r=await fetch('/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(v)});
+  const j=await r.json(); presetStatus.textContent='✅ Saved: '+JSON.stringify(j); chipMode.textContent='Preset';
+};
+document.getElementById('btnCustom').onclick=async()=>{
+  const v={on_s:parseFloat(on_s.value),off_s:parseFloat(off_s.value)};
+  const r=await fetch('/set',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(v)});
+  const j=await r.json(); customStatus.textContent='✅ Saved: '+JSON.stringify(j); chipMode.textContent='Custom';
+};
+
+const ctx=document.getElementById('tempChart').getContext('2d');
+const chart=new Chart(ctx,{type:'line',data:{labels:[],datasets:[{label:'Temperature (°C)',data:[],borderColor:'#2563eb',tension:.3}]},options:{animation:false,plugins:{legend:{display:true}}}});
+let ofs=-1;
+async function step(){
+  try{
+    const r=await fetch(`/chart-tail?ofs=${ofs}&nocache=${Date.now()}`);
+    if(!r.ok) return; const j=await r.json(); ofs=j.ofs;
+    for(const p of j.points){ chart.data.labels.push(p.ts); chart.data.datasets[0].data.push(p.obj??p.amb); if(chart.data.labels.length>300){chart.data.labels.shift(); chart.data.datasets[0].data.shift();} }
+    chart.update('none');
+  }catch(_){}
+}
+refresh(); step(); setInterval(step,1000);
+</script>
+{% endblock %} -->

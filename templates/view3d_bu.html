@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+from flask import Flask, send_from_directory, send_file, Response
+import os, traceback
+
+# ======== 경로/설정 ========
+MODEL_ROOT  = "/home/fabless/DECA/TestSamples/examples/results"
+MODEL_FILE  = "cha.obj"
+THREE_DIR   = "/home/fabless/three"
+THERMAL_IMG = "/home/fabless/amg8833/sample.jpg"
+
+app = Flask(__name__)
+
+# ======== 단일 HTML (base 디자인 + 3D 뷰어 통합) ========
+VIEW3D_PAGE = r"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>3D Model · AI Thermal Skin Care</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#eef4ff; --fg:#0f172a; --muted:#8a93a5; --card:#ffffff; --line:#e9eef7;
+    --accent:#6dd6ff; --accent-2:#ff6ea8; --tile-1:#6f7bfd; --tile-2:#33c9a5; --radius:28px;
+  }
+  html,body{height:100%}
+  body{
+    margin:0; font-family:'Inter',system-ui,Segoe UI,Roboto,Helvetica,Arial;
+    background:linear-gradient(180deg,#eaf2ff 0%,#f7fbff 40%,#ffffff 100%);
+    color:var(--fg); display:flex; align-items:center; justify-content:center; padding:18px;
+  }
+  .phone{ width:min(420px,100%); background:var(--card); border-radius:36px;
+    box-shadow:0 24px 60px rgba(15,23,42,.14); overflow:hidden; border:1px solid var(--line); }
+
+  .header{display:flex; align-items:center; justify-content:space-between; padding:18px 22px 10px 22px;}
+  .back{color:var(--muted); font-weight:600}
+  .title{font-weight:800; letter-spacing:.2px}
+  .dots{letter-spacing:2px; color:var(--muted)}
+
+  .page{ padding-bottom:10px; }
+  .page-pad{ padding:0 18px 12px 18px; }
+  .page-title{ margin:10px 0 12px 0; font-weight:800; }
+
+  .card{ background:#fff; border:1px solid var(--line); border-radius:22px; padding:12px; }
+  .muted{ color:var(--muted); }
+
+  .nav{ display:flex; justify-content:space-around; align-items:center; background:#fff; border-top:1px solid #e5e7eb;
+        border-radius:0 0 22px 22px; padding:10px 0; font-weight:600; }
+  .nav a{ display:flex; flex-direction:column; align-items:center; color:#9ca3af; text-decoration:none; transition:color .3s; }
+  .nav a.active{ color:#2563eb; } .nav a span{ font-size:13px; margin-top:2px; }
+
+  /* 3D 영역 (카드를 420px 폭 안에서 꽉 채움) */
+  .viewer-card{ margin-top:10px; padding:0; overflow:hidden }
+  .viewer-top{ display:flex; align-items:center; justify-content:space-between; padding:10px 12px; border-bottom:1px solid var(--line); }
+  .viewer-wrap{ position:relative; width:100%; height:420px; background:#0b0f19; }
+  .viewer-wrap canvas{ position:absolute; inset:0; }
+  .status{ position:absolute; left:10px; bottom:10px; color:#fff; background:rgba(0,0,0,.45);
+           padding:6px 10px; border-radius:10px; font-size:12px }
+  .hud{ position:absolute; right:10px; top:10px; background:rgba(255,255,255,.92); color:#111;
+        padding:8px 10px; border-radius:12px; font-size:12px; max-width:260px }
+  .hud h4{ margin:0 0 6px 0; font-size:12px }
+  .hud .row{ display:grid; grid-template-columns:60px 1fr 46px; gap:6px; align-items:center; margin:6px 0; }
+  .hud input[type=range]{ width:100% }
+  .warn{ position:absolute; right:10px; bottom:10px; color:#fff; background:rgba(0,0,0,.55);
+         padding:6px 10px; border-radius:10px; font-size:12px; display:none }
+  .btn{ appearance:none; border:1px solid var(--line); background:#fff; padding:6px 10px; border-radius:10px; cursor:pointer; font-weight:600 }
+</style>
+
+<!-- import map: three 별칭 -> /three/three.module.js -->
+<script type="importmap">
+{ "imports": { "three": "/three/three.module.js" } }
+</script>
+</head>
+<body>
+<div class="phone">
+  <!-- Header -->
+  <div class="header">
+    <div class="back">Back</div>
+    <div class="title">AI Thermal Skin Care</div>
+    <div class="dots">???</div>
+  </div>
+
+  <!-- Content -->
+  <div class="page">
+    <div class="page-pad">
+      <h1 class="page-title">?? 3D 모델</h1>
+      <div class="card viewer-card">
+        <div class="viewer-top">
+          <div class="muted" style="font-size:12px">
+            <strong>/model/{{MODEL_FILE}}</strong> ({{MODEL_ROOT}})
+          </div>
+          <div style="display:flex; gap:8px">
+            <button id="fit" class="btn">Fit</button>
+            <button id="reload" class="btn">Reload</button>
+          </div>
+        </div>
+
+        <div class="viewer-wrap" id="viewer">
+          <canvas id="cv"></canvas>
+          <div class="status" id="status">Loading…</div>
+          <div class="hud">
+            <h4>Thermal Texture</h4>
+            <div class="row">
+              <label>Blend</label>
+              <input id="blend" type="range" min="0" max="2" step="0.01" value="1.00">
+              <input id="blendv" value="1.00">
+            </div>
+            <div style="font-size:11px; opacity:.8">Image: <code>/thermal-image</code></div>
+          </div>
+          <div class="warn" id="warn">Image load failed</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom nav -->
+  <div class="nav">
+    <a href="#" class="">
+      <div>??? <span>실시간 측정</span></div>
+    </a>
+    <a href="#" class="">
+      <div>???? <span>냉온 제어</span></div>
+    </a>
+    <a href="/viewer" class="active">
+      <div>?? <span>3D 모델</span></div>
+    </a>
+    <a href="#" class="">
+      <div>?? <span>3D 모델 생성</span></div>
+    </a>
+  </div>
+</div>
+
+<script type="module">
+  import * as THREE from 'three';
+  import { OrbitControls } from '/three/OrbitControls.js';
+  import { OBJLoader }    from '/three/OBJLoader.js';
+  import { MTLLoader }    from '/three/MTLLoader.js';
+
+  const canvas  = document.getElementById('cv');
+  const statusEl= document.getElementById('status');
+  const warnEl  = document.getElementById('warn');
+  const blendEl = document.getElementById('blend');
+  const blendv  = document.getElementById('blendv');
+
+  function setStatus(t){ statusEl.textContent = t; }
+
+  // renderer/scene/camera
+  const renderer = new THREE.WebGLRenderer({canvas, antialias:true});
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b0f19);
+
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 10000);
+  camera.position.set(3,2,4);
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+
+  scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+  const dir = new THREE.DirectionalLight(0xffffff, 1.1); dir.position.set(5,10,7); scene.add(dir);
+
+  let modelRoot = new THREE.Group(); scene.add(modelRoot);
+
+  function resize(){
+    const el = document.getElementById('viewer');
+    renderer.setSize(el.clientWidth, el.clientHeight, false);
+    camera.aspect = el.clientWidth / el.clientHeight;
+    camera.updateProjectionMatrix();
+  }
+  addEventListener('resize', resize); resize();
+  (function loop(){ requestAnimationFrame(loop); controls.update(); renderer.render(scene,camera); })();
+
+  function frame(obj){
+    const box = new THREE.Box3().setFromObject(obj);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    obj.position.sub(center);
+    const maxDim = Math.max(size.x,size.y,size.z);
+    const fitH = maxDim / (2*Math.tan(THREE.MathUtils.degToRad(camera.fov)/2));
+    const fitW = fitH / camera.aspect;
+    const dist = 1.2 * Math.max(fitH,fitW);
+    camera.position.set(0,0,dist);
+    camera.near = dist/100; camera.far = dist*100; camera.updateProjectionMatrix();
+    controls.target.set(0,0,0); controls.update();
+  }
+
+  document.getElementById('fit').addEventListener('click', ()=> frame(modelRoot));
+  document.getElementById('reload').addEventListener('click', ()=> loadModel(true));
+
+  // thermal texture
+  const texLoader = new THREE.TextureLoader();
+  let thermalTex = null;
+
+  async function loadThermal(){
+    return new Promise((resolve)=>{
+      texLoader.load(
+        '/thermal-image?nocache='+Date.now(),
+        tex => { tex.colorSpace = THREE.SRGBColorSpace; thermalTex = tex; warnEl.style.display='none'; resolve(true); },
+        undefined,
+        _err => { warnEl.style.display='block'; resolve(false); }
+      );
+    });
+  }
+
+  function ensureUV(mesh){
+    const g = mesh.geometry;
+    if (g.attributes.uv) return;
+    g.computeBoundingBox();
+    const bb = g.boundingBox;
+    const size = new THREE.Vector3().subVectors(bb.max, bb.min);
+    const pos = g.attributes.position;
+    const uv = new Float32Array(pos.count * 2);
+    for(let i=0;i<pos.count;i++){
+      const x = pos.getX(i), y = pos.getY(i);
+      const u = (x - bb.min.x) / (size.x || 1);
+      const v = 1.0 - (y - bb.min.y) / (size.y || 1);
+      uv[i*2] = u; uv[i*2+1] = v;
+    }
+    g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    g.attributes.uv.needsUpdate = true;
+  }
+
+  function applyThermal(mesh){
+    ensureUV(mesh);
+    if(!mesh.material || !('emissive' in mesh.material)){
+      mesh.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness:0.9, metalness:0.0 });
+    }
+    mesh.material.emissive = new THREE.Color(0xffffff);
+    mesh.material.emissiveMap = thermalTex;
+    mesh.material.emissiveIntensity = parseFloat(blendEl.value);
+    mesh.material.needsUpdate = true;
+  }
+
+  async function loadModel(reapply=false){
+    setStatus('Scanning OBJ…');
+    // mtllib 이름 찾기
+    let mtlName = null;
+    try{
+      const r = await fetch('/model/{{MODEL_FILE}}', {cache:'no-store'});
+      const t = await r.text();
+      const m = t.match(/mtllib\s+(.+)\s*$/mi);
+      if(m && m[1]) mtlName = m[1].trim();
+    }catch(_){}
+
+    // cleanup
+    scene.remove(modelRoot);
+    modelRoot.traverse(o=>{
+      if(o.geometry) o.geometry.dispose();
+      if(o.material){
+        const mats = Array.isArray(o.material)?o.material:[o.material];
+        for(const m of mats){ for(const k in m){ const v=m[k]; if(v&&v.isTexture) v.dispose(); } m.dispose?.(); }
+      }
+    });
+    modelRoot = new THREE.Group(); scene.add(modelRoot);
+
+    const objLoader = new OBJLoader();
+    const mtlLoader = new MTLLoader();
+
+    try{
+      setStatus('Loading…');
+      if(mtlName){
+        const materials = await mtlLoader.loadAsync('/model/'+mtlName);
+        materials.preload(); objLoader.setMaterials(materials);
+      }
+      // thermal 먼저
+      if(!reapply || !thermalTex) await loadThermal();
+
+      const obj = await objLoader.loadAsync('/model/{{MODEL_FILE}}');
+      obj.traverse(n=>{
+        if(n.isMesh){
+          if(!n.material || !('emissive' in n.material)){
+            n.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness:0.9, metalness:0.0 });
+          }
+          if(thermalTex) applyThermal(n);
+        }
+      });
+      modelRoot.add(obj);
+      frame(modelRoot);
+      setStatus('Ready');
+    }catch(e){
+      console.error(e);
+      setStatus('Load failed');
+      alert('Load failed: '+(e?.message||e));
+    }
+  }
+
+  blendEl.addEventListener('input', ()=>{
+    blendv.value = (+blendEl.value).toFixed(2);
+    modelRoot.traverse(n=>{
+      if(n.isMesh && n.material) n.material.emissiveIntensity = parseFloat(blendEl.value);
+    });
+  });
+  blendv.value = (+blendEl.value).toFixed(2);
+
+  await loadModel(false);
+</script>
+</body>
+</html>
+"""
+
+# ======== Routes ========
+@app.get("/")
+def root():
+    # 바로 /viewer로 이동
+    return '<meta http-equiv="refresh" content="0; url=/viewer">Go to <a href="/viewer">/viewer</a>'
+
+@app.get("/viewer")
+def viewer():
+    try:
+        html = VIEW3D_PAGE.replace("{{MODEL_FILE}}", MODEL_FILE).replace("{{MODEL_ROOT}}", MODEL_ROOT)
+        return Response(html, mimetype="text/html; charset=utf-8")
+    except Exception:
+        return ("TEMPLATE ERROR\n\n"+traceback.format_exc(), 500, {"Content-Type":"text/plain; charset=utf-8"})
+
+@app.get("/model/<path:filename>")
+def model_file(filename):
+    return send_from_directory(MODEL_ROOT, filename, as_attachment=False)
+
+@app.get("/three/<path:filename>")
+def three_file(filename):
+    return send_from_directory(THREE_DIR, filename, as_attachment=False)
+
+@app.get("/thermal-image")
+def thermal_image():
+    if not os.path.exists(THERMAL_IMG):
+        try:
+            from io import BytesIO
+            from PIL import Image
+            img = Image.new("RGB", (1,1), (0,0,0))
+            bio = BytesIO(); img.save(bio, format="PNG"); bio.seek(0)
+            return send_file(bio, mimetype="image/png")
+        except Exception:
+            # PIL 없으면 404
+            return ("thermal image not found", 404)
+    ext = os.path.splitext(THERMAL_IMG)[1].lower()
+    mime = "image/jpeg" if ext in (".jpg",".jpeg") else "image/png"
+    return send_file(THERMAL_IMG, mimetype=mime)
+
+# ======== Run (고정 포트) ========
+if __name__ == "__main__":
+    # http://192.9.81.162:7443/viewer
+    app.run(host="0.0.0.0", port=7443, debug=False)

@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% set active = 'view' %}
+{% block title %}3D 모델 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+  <div class="chips">
+    <div class="chip">
+      <div>
+        <div class="val">?��</div>
+        <div class="sub">3D Model Viewer</div>
+      </div>
+    </div>
+    <div class="chip">
+      <div>
+        <div class="val" id="viewerStatus">Ready</div>
+        <div class="sub">Status</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tiles" style="grid-template-columns:1fr;">
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">OBJ Viewer</h4>
+
+      <div class="card" style="padding:0; overflow:hidden; border-radius:16px;">
+        <div id="viewer-top" style="display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line)">
+          <strong style="font-weight:800;" id="modelName">cha.obj</strong>
+          <button id="fit" class="btn" style="margin-left:auto">Fit</button>
+          <button id="reload" class="btn">Reload</button>
+        </div>
+
+        <div id="viewer" style="position:relative;height:440px;background:#0b0f19">
+          <canvas id="canvas" style="position:absolute;inset:0"></canvas>
+          <div id="status" style="position:absolute;left:12px;bottom:12px;color:#fff;background:rgba(0,0,0,.45);padding:6px 10px;border-radius:10px;font-size:12px">Loading??/div>
+
+          <div id="panel" style="position:absolute;left:12px;top:12px;background:rgba(255,255,255,.92);padding:10px 12px;border-radius:12px;font-size:12px;color:#111;max-width:270px">
+            <h3 style="margin:0 0 8px 0;font-size:13px">Thermal Texture</h3>
+            <div class="row" style="display:grid;grid-template-columns:64px 1fr 52px;gap:6px;align-items:center;margin:5px 0">
+              <label>Blend</label>
+              <input id="blend" type="range" min="0" max="2" step="0.01" value="1.0">
+              <input id="blendv" value="1.00">
+            </div>
+            <div style="font-size:11px;opacity:.8">Image: <code>/thermal-image</code></div>
+          </div>
+
+          <div id="warn" style="position:absolute;right:12px;top:12px;color:#fff;background:rgba(0,0,0,.55);padding:6px 10px;border-radius:10px;font-size:12px;display:none">?��?지 로드 ?�패</div>
+        </div>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body_extra %}
+<!-- Use your own server paths via url_for so the page works on any host/port -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+  }
+}
+</script>
+<script type="module">
+  const STATUS = document.getElementById('status');
+  const viewerStatus = document.getElementById('viewerStatus');
+  const modelName = document.getElementById('modelName');
+
+const URLS = {
+  OBJ: "/external/DECA/TestSamples/examples/results/cha/cha.obj",
+  THERMAL: "/external/amg8833/sample.jpg",
+  ORBIT: "/external/three/OrbitControls.js",
+  OBJL: "/external/three/OBJLoader.js",
+  MTL: "/external/three/MTLLoader.js"
+};
+  modelName.textContent = URLS.OBJ.split('/').pop();
+
+  const [{default: OrbitControls}, {OBJLoader}, {MTLLoader}] = await Promise.all([
+    import(URLS.ORBIT), import(URLS.OBJL), import(URLS.MTL)
+  ]);
+  const { default: THREE } = await import('three');
+
+  const canvas = document.getElementById('canvas');
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias:true });
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  const scene = new THREE.Scene(); scene.background = new THREE.Color(0x0b0f19);
+  const camera = new THREE.PerspectiveCamera(60, 1, 0.01, 10000); camera.position.set(3,2,4);
+  const controls = new OrbitControls(camera, renderer.domElement); controls.enableDamping = true;
+  scene.add(new THREE.AmbientLight(0xffffff, 0.7));
+  const dir = new THREE.DirectionalLight(0xffffff, 1.1); dir.position.set(5,10,7); scene.add(dir);
+
+  let modelRoot = new THREE.Group(); scene.add(modelRoot);
+
+  function setStatus(t){ STATUS.textContent=t; viewerStatus.textContent=t; }
+  function resize(){ const el=document.getElementById('viewer'); renderer.setSize(el.clientWidth, el.clientHeight, false); camera.aspect=el.clientWidth/el.clientHeight; camera.updateProjectionMatrix(); }
+  addEventListener('resize', resize); resize();
+  (function loop(){ requestAnimationFrame(loop); controls.update(); renderer.render(scene,camera); })();
+
+  function frame(obj){
+    const box=new THREE.Box3().setFromObject(obj), size=box.getSize(new THREE.Vector3()), center=box.getCenter(new THREE.Vector3());
+    obj.position.sub(center);
+    const maxDim=Math.max(size.x,size.y,size.z), fitH=maxDim/(2*Math.tan(THREE.MathUtils.degToRad(camera.fov)/2)), fitW=fitH/camera.aspect;
+    const dist=1.2*Math.max(fitH,fitW); camera.position.set(0,0,dist); camera.near=dist/100; camera.far=dist*100; camera.updateProjectionMatrix();
+    controls.target.set(0,0,0); controls.update();
+  }
+
+  // Progress UI
+  const manager = new THREE.LoadingManager();
+  manager.onStart   = ()=> setStatus('Loading??0%');
+  manager.onProgress=(url,loaded,total)=> setStatus(`Loading??${Math.round(loaded/Math.max(total,1)*100)}%`);
+  manager.onLoad    = ()=> setStatus('Loaded');
+
+  const objLoader = new OBJLoader(manager);
+  const mtlLoader = new MTLLoader(manager);
+
+  // 1) Load OBJ immediately
+  const objPromise = objLoader.loadAsync(URLS.OBJ).then(obj=>{
+    // show asap
+    scene.remove(modelRoot);
+    modelRoot = new THREE.Group();
+    modelRoot.add(obj);
+    scene.add(modelRoot);
+    frame(modelRoot);
+  });
+
+  // 2) Try to fetch same-basename MTL non-blocking
+  const base = URLS.OBJ.replace(/\.obj$/i,'');
+  const mtlUrl = base + '.mtl';
+  const mtlPromise = fetch(mtlUrl, {method:'HEAD', cache:'no-store'})
+    .then(r => r.ok ? mtlLoader.loadAsync(mtlUrl) : null)
+    .catch(()=>null)
+    .then(materials=>{
+      if(!materials) return;
+      materials.preload();
+      objLoader.setMaterials(materials);
+      // Reload OBJ quickly with materials and swap in-place
+      return objLoader.loadAsync(URLS.OBJ).then(obj=>{
+        const old = modelRoot; const next = new THREE.Group(); next.add(obj);
+        scene.remove(old); modelRoot = next; scene.add(modelRoot); frame(modelRoot);
+      });
+    });
+
+  // 3) Load thermal texture lazily and apply when ready
+  const texLoader = new THREE.TextureLoader(manager);
+  let thermalTex = null;
+  const thermalPromise = new Promise(resolve=>{
+    texLoader.load(
+      URLS.THERMAL + '?nocache=' + Date.now(),
+      tex => { tex.colorSpace = THREE.SRGBColorSpace; thermalTex = tex; document.getElementById('warn').style.display='none'; resolve(true); },
+      undefined,
+      _err => { document.getElementById('warn').style.display='block'; resolve(false); }
+    );
+  });
+
+  function ensureUV(mesh){
+    const g=mesh.geometry; if(g.attributes.uv) return;
+    g.computeBoundingBox(); const bb=g.boundingBox, size=new THREE.Vector3().subVectors(bb.max,bb.min), pos=g.attributes.position, uv=new Float32Array(pos.count*2);
+    for(let i=0;i<pos.count;i++){ const x=pos.getX(i), y=pos.getY(i); uv[i*2]=(x-bb.min.x)/(size.x||1); uv[i*2+1]=1-(y-bb.min.y)/(size.y||1); }
+    g.setAttribute('uv', new THREE.BufferAttribute(uv,2)); g.attributes.uv.needsUpdate=true;
+  }
+  function applyTexture(mesh){
+    ensureUV(mesh);
+    if(!mesh.material || !('emissive' in mesh.material)){
+      mesh.material = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness:0.9, metalness:0.0 });
+    }
+    mesh.material.emissive = new THREE.Color(0xffffff);
+    mesh.material.emissiveMap = thermalTex;
+    mesh.material.emissiveIntensity = parseFloat(document.getElementById('blend').value);
+    mesh.material.needsUpdate = true;
+  }
+
+  // When OBJ and (optionally) thermal are done, attach emissive map
+  Promise.allSettled([objPromise, mtlPromise, thermalPromise]).then(()=>{
+    if(!thermalTex) return; // still show model without it
+    modelRoot.traverse(n=>{ if(n.isMesh) applyTexture(n); });
+    setStatus('Ready');
+  });
+
+  // UI hooks
+  document.getElementById('fit').addEventListener('click', ()=> frame(modelRoot));
+document.getElementById('reload').addEventListener('click', () => {
+  setStatus('Reloading…');
+  location.reload();
+});
+  const blend = document.getElementById('blend'), blendv = document.getElementById('blendv');
+  blend.addEventListener('input', ()=>{
+    blendv.value = (+blend.value).toFixed(2);
+    modelRoot.traverse(n=>{ if(n.isMesh && n.material) n.material.emissiveIntensity = parseFloat(blend.value); });
+  });
+  blendv.value = (+blend.value).toFixed(2);
+</script>
+{% endblock %}
+

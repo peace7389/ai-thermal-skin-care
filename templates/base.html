@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>{% block title %}AI Thermal Skin Care{% endblock %}</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#eef4ff; --fg:#0f172a; --muted:#8a93a5; --card:#ffffff; --line:#e9eef7;
+    --accent:#6dd6ff; --accent-2:#ff6ea8; --tile-1:#6f7bfd; --tile-2:#33c9a5; --radius:28px;
+  }
+  html,body{height:100%}
+  body{
+    margin:0; font-family:'Inter',system-ui,Segoe UI,Roboto,Helvetica,Arial;
+    background:linear-gradient(180deg,#eaf2ff 0%,#f7fbff 40%,#ffffff 100%);
+    color:var(--fg); display:flex; align-items:center; justify-content:center; padding:18px;
+  }
+  .phone{ width:min(420px,100%); background:var(--card); border-radius:36px;
+    box-shadow:0 24px 60px rgba(15,23,42,.14); overflow:hidden; border:1px solid var(--line); }
+
+  /* Header */
+  .header{display:flex; align-items:center; justify-content:space-between; padding:18px 22px 10px 22px;}
+  .back{color:var(--muted); font-weight:600}
+  .title{font-weight:800; letter-spacing:.2px}
+  .dots{letter-spacing:2px; color:var(--muted)}
+
+  /* Chips */
+  .chips{display:grid; grid-template-columns:1fr 1fr; gap:12px; padding:0 18px 6px 18px;}
+  .chip{background:#f7faff; border:1px solid var(--line); padding:14px; border-radius:18px;
+        display:flex; align-items:center; gap:10px; box-shadow:0 6px 18px rgba(40,80,160,.05) inset;}
+  .chip .val{font-weight:800}
+  .chip .sub{font-size:.78rem; color:var(--muted); margin-top:2px}
+
+  /* Gauge */
+  .gauge-wrap{position:relative; display:flex; align-items:center; justify-content:center; padding:10px 0 4px 0;}
+  .gauge{width:300px; height:300px; filter:drop-shadow(0 8px 20px rgba(40,120,200,.10));}
+  .gauge .bg-ring{ stroke:#e9f1ff; stroke-width:20; fill:none; }
+  .gauge .arc{ stroke:url(#grad1); stroke-width:22; stroke-linecap:round; fill:none;
+               transition: stroke-dashoffset .6s cubic-bezier(.2,.8,.2,1); }
+  .gauge .ticks{ stroke:#e8eef8; stroke-width:2 }
+  .gauge-center{ position:absolute; text-align:center; }
+  .gauge-center .val{ font-size:2.6rem; font-weight:800; color:#fff }
+  .gauge-center .label{ color:var(--muted) }
+
+  /* Tiles */
+  .tiles{ padding:12px 18px 14px 18px; display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .tile{ color:#fff; border-radius:22px; padding:16px; display:flex; flex-direction:column; gap:12px; position:relative;
+         box-shadow:0 16px 28px rgba(0,0,0,.08); }
+  .tile1{ background:linear-gradient(180deg,#7b89ff 0%, #665cff 100%) }
+  .tile2{ background:linear-gradient(180deg,#3bd9b1 0%, #12b48f 100%) }
+  .tile h4{ margin:0; font-weight:700 } .tile .big{ font-size:1.4rem; font-weight:800 }
+  .switch{ position:absolute; right:12px; top:12px; width:46px; height:26px; background:rgba(255,255,255,.35);
+           border-radius:40px; display:flex; align-items:center; padding:3px; cursor:pointer; transition:background .25s; }
+  .switch>i{ display:block; width:20px; height:20px; background:#fff; border-radius:50%;
+             transform:translateX(0); transition:transform .25s cubic-bezier(.2,.7,.2,1); }
+  .switch.on{ background:rgba(255,255,255,.8) } .switch.on>i{ transform:translateX(20px) }
+
+  /* Bottom nav */
+  .nav{ display:flex; justify-content:space-around; align-items:center; background:#fff; border-top:1px solid #e5e7eb;
+        border-radius:0 0 22px 22px; padding:10px 0; font-weight:600; }
+  .nav a{ display:flex; flex-direction:column; align-items:center; color:#9ca3af; text-decoration:none; transition:color .3s; }
+  .nav a.active{ color:#2563eb; } .nav a span{ font-size:13px; margin-top:2px; }
+
+  /* Utility for inner content spacing */
+  .page{ padding-bottom:10px; }
+</style>
+</head>
+<body>
+<div class="phone">
+
+  <!-- Header -->
+  <div class="header">
+    <div class="back">Back</div>
+    <div class="title">AI Thermal Skin Care</div>
+    <div class="dots">•••</div>
+  </div>
+
+  <!-- Page-specific content -->
+  <div class="page">
+    {% block content %}{% endblock %}
+  </div>
+
+<div class="nav">
+  <a href="{{ url_for('index') }}"     class="{% if active=='home' %}active{% endif %}">
+    <div>🌡️ <span>실시간 측정</span></div>
+  </a>
+  <a href="{{ url_for('cooling') }}"   class="{% if active=='cool' %}active{% endif %}">
+    <div>❄️🔥 <span>냉온 제어</span></div>
+  </a>
+  <a href="{{ url_for('viewer') }}"    class="{% if active=='view3d' %}active{% endif %}">
+    <div>💠 <span>3D 모델</span></div>
+  </a>
+  <a href="{{ url_for('generate3d') }}" class="{% if active=='gen3d' %}active{% endif %}">
+    <div>🤳 <span>3D 모델 생성</span></div>
+  </a>
+</div>
+
+{% block body_extra %}{% endblock %}
+</body>
+</html>

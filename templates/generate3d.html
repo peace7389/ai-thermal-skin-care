@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+{% set active = 'gen' %}
+{% block title %}3D 모델 생성 · AI Thermal Skin Care{% endblock %}
+
+{% block content %}
+  <!-- Top chips -->
+  <div class="chips">
+    <div class="chip">
+      <div>
+        <div class="val">🤳</div>
+        <div class="sub">사진 촬영/업로드</div>
+      </div>
+    </div>
+    <div class="chip">
+      <div>
+        <div class="val" id="jobState">Idle</div>
+        <div class="sub">상태</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="tiles" style="grid-template-columns:1fr;">
+    <!-- Capture / Upload -->
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">입력 이미지</h4>
+      <div class="page-pad" style="padding:0 0 6px 0;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+          <button id="btnCapture" class="btn" style="border:1px solid #e4e8f0;padding:10px;border-radius:10px;background:#fff;cursor:pointer">
+            📷 촬영
+          </button>
+
+          <label class="btn" style="text-align:center;border:1px solid #e4e8f0;padding:10px;border-radius:10px;background:#fff;cursor:pointer">
+            ⬆️ 업로드
+            <input id="fileInput" type="file" accept="image/*" style="display:none">
+          </label>
+        </div>
+
+        <div id="inputInfo" class="sub" style="margin-top:8px;color:#8a93a5">이미지 없음</div>
+        <img id="preview" alt="" style="display:none;max-width:100%;border-radius:12px;margin-top:8px;border:1px solid #e9eef7;">
+      </div>
+    </div>
+
+    <!-- Run DECA -->
+    <div class="tile" style="background:#fff;color:#0f172a;border:1px solid var(--line);">
+      <h4 style="color:#0f172a">DECA 변환</h4>
+      <div class="page-pad" style="padding:0 0 6px 0;">
+        <button id="btnRun" class="btn" style="border:1px solid #e4e8f0;padding:10px;border-radius:10px;background:#2563eb;color:#fff;cursor:pointer;font-weight:600">
+          DECA 실행
+        </button>
+        <div id="runMsg" class="sub" style="margin-top:8px"></div>
+        <progress id="prog" value="0" max="100" style="width:100%;height:8px;margin-top:10px;display:none"></progress>
+
+        <div id="resultBox" style="display:none;margin-top:12px">
+          <div class="sub">완료: <code id="outDir"></code></div>
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
+            <!-- Your viewer should accept ?obj=<url> -->
+            <a id="openViewer" class="btn" style="text-decoration:none;border:1px solid #e4e8f0;padding:8px 10px;border-radius:10px;background:#fff;cursor:pointer">💠 3D 뷰어에서 열기</a>
+            <a id="openFolder" class="btn" style="text-decoration:none;border:1px solid #e4e8f0;padding:8px 10px;border-radius:10px;background:#fff;cursor:pointer">📂 결과 폴더</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+{% endblock %}
+
+{% block body_extra %}
+<script>
+  const jobState   = document.getElementById('jobState');
+  const inputInfo  = document.getElementById('inputInfo');
+  const preview    = document.getElementById('preview');
+  const runBtn     = document.getElementById('btnRun');
+  const runMsg     = document.getElementById('runMsg');
+  const prog       = document.getElementById('prog');
+  const resultBox  = document.getElementById('resultBox');
+  const outDirEl   = document.getElementById('outDir');
+  const openViewer = document.getElementById('openViewer');
+  const openFolder = document.getElementById('openFolder');
+
+  let source = null;  // { type:'capture'|'upload', path:'/external/...jpg', name:'...' }
+  let jobId  = null;
+
+  function setStatus(t){ jobState.textContent = t; }
+  function showPreview(path){
+    preview.src = path + '?nocache=' + Date.now();
+    preview.style.display = 'block';
+  }
+
+  // ---- Camera capture (uses POST /take-photo from app.py) ----
+  document.getElementById('btnCapture').addEventListener('click', async ()=>{
+    setStatus('Capturing…');
+    runMsg.textContent = '';
+    resultBox.style.display='none';
+
+    try{
+      const r = await fetch('/take-photo', { method: 'POST' });
+      if(!r.ok) throw new Error(await r.text());
+      const j = await r.json();
+      source = { type:'capture', path:j.url, name:j.filename };
+      inputInfo.textContent = '촬영 성공: ' + j.filename;
+      showPreview(j.url);
+      setStatus('Ready');
+    }catch(e){
+      setStatus('Error');
+      runMsg.textContent = '촬영 실패: ' + e.message;
+    }
+  });
+
+  // ---- Upload file -> /gen3d/upload (backend should save to work/uploads & return {url, filename}) ----
+  document.getElementById('fileInput').addEventListener('change', async (ev)=>{
+    const f = ev.target.files?.[0];
+    if(!f) return;
+    setStatus('Uploading…');
+    runMsg.textContent = '';
+    resultBox.style.display='none';
+
+    const fd = new FormData();
+    fd.append('file', f);
+
+    try{
+      const r = await fetch('/gen3d/upload', { method:'POST', body: fd });
+      if(!r.ok) throw new Error(await r.text());
+      const j = await r.json();
+      source = { type:'upload', path:j.url, name:j.filename };
+      inputInfo.textContent = '업로드 성공: ' + j.filename;
+      showPreview(j.url);
+      setStatus('Ready');
+    }catch(e){
+      setStatus('Error');
+      runMsg.textContent = '업로드 실패: ' + e.message;
+    }finally{
+      ev.target.value = '';
+    }
+  });
+
+  // ---- Run DECA job ----
+  runBtn.addEventListener('click', async ()=>{
+    if(!source){
+      runMsg.textContent = '먼저 촬영 또는 업로드를 해주세요.';
+      return;
+    }
+    setStatus('Running…');
+    prog.style.display='block';
+    prog.value=10;
+    runMsg.textContent='DECA 실행 중…';
+    resultBox.style.display='none';
+
+    try{
+      const r = await fetch('/gen3d/start', {
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ image_url: source.path })
+      });
+      if(!r.ok) throw new Error(await r.text());
+      const j = await r.json();
+      jobId = j.job_id;
+      poll();
+    }catch(e){
+      setStatus('Error');
+      runMsg.textContent = '시작 실패: ' + e.message;
+      prog.style.display='none';
+    }
+  });
+
+  // ---- Poll job status ----
+  async function poll(){
+    try{
+      const r = await fetch(`/gen3d/status?job=${encodeURIComponent(jobId)}&nocache=${Date.now()}`);
+      if(!r.ok) throw new Error(await r.text());
+      const j = await r.json();
+
+      if (j.progress != null) prog.value = j.progress;
+      setStatus(j.state);
+
+      if (j.state === 'done'){
+        prog.style.display = 'none';
+        runMsg.textContent = '완료';
+        resultBox.style.display = 'block';
+        outDirEl.textContent = j.output_dir;
+
+        // Your /viewer should load the OBJ url via ?obj=
+        openViewer.href = `/viewer?obj=${encodeURIComponent(j.obj_url)}`;
+        openFolder.href = j.out_url;
+        return;
+      }
+      if (j.state === 'error'){
+        prog.style.display = 'none';
+        runMsg.textContent = '오류: ' + (j.error || 'unknown');
+        return;
+      }
+      setTimeout(poll, 1000);
+    }catch(e){
+      prog.style.display='none';
+      runMsg.textContent = '폴링 실패: ' + e.message;
+      setStatus('error');
+    }
+  }
+</script>
+{% endblock %}
