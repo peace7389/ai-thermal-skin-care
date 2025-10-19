@@ -5,7 +5,7 @@ AI Thermal Skin Care – Flask backend
 """
 
 from __future__ import annotations
-import json, os, re, subprocess, uuid, time
+import json, os, re, subprocess, uuid, time, shutil, threading
 from collections import deque
 from typing import Iterable, Iterator, List, Dict, Any
 from pathlib import Path
@@ -14,9 +14,10 @@ from flask import (
     send_from_directory, send_file
 )
 
-DECA_PYTHON = Path("/home/fabless/miniforge3/envs/deca/bin/python")
-DECA_REPO   = Path("/home/fabless/UI/deca")
-
+# ------------------ DECA config (edit or set env vars) ------------------
+DECA_PYTHON = Path(os.environ.get("DECA_PYTHON", "/home/fabless/miniforge3/envs/deca/bin/python"))
+DECA_REPO   = Path(os.environ.get("DECA_REPO",   "/home/fabless/UI/DECA"))
+DECA_SCRIPT = DECA_REPO / "demos" / "demo_reconstruct.py"
 
 # ---------------------------------------------------------------------
 # Paths & constants
@@ -62,30 +63,9 @@ try:
 except Exception:
     pass
 
-# ---------------------------------------------------------------------
-# DECA CONFIG –– EDIT THESE TWO PATHS
-# ---------------------------------------------------------------------
-# 1) Python executable INSIDE your DECA virtual environment
-DECA_PYTHON = Path(os.environ.get(
-    "DECA_PYTHON",
-    "/home/fabless/miniconda3/envs/deca/bin/python"  # <-- change if different
-))
-
-# 2) Path to the DECA repository root (with demos/… inside)
-DECA_REPO = Path(os.environ.get(
-    "DECA_REPO",
-    str(APP_DIR / "deca")  # e.g., cloned as ./UI/deca
-))
-
-DECA_SCRIPT = DECA_REPO / "demos" / "demo_reconstruct.py"
-
-# Simple in-memory job registry
+# ----------------------------- DECA jobs ------------------------------
 JOBS: Dict[str, Dict[str, Any]] = {}
-# Each job: {
-#   id, image_path, out_dir, obj_path, mtl_path, tex_path,
-#   log_path, state('queued'|'running'|'done'|'error'),
-#   progress(int 0-100), started_at, finished_at, error
-# }
+# Each job: { id, image_path, out_dir, log_path, state, progress, started_at, finished_at, error }
 
 # ---------------------------------------------------------------------
 # Helpers
@@ -117,6 +97,30 @@ def _parse_log_lines(lines_iter: Iterable[str]) -> Iterator[Dict[str, Any]]:
                    "amb": float(m.group("amb")),
                    "obj": float(m.group("obj"))}
 
+# ---- camera tool detection ----
+def _which(cmd: str) -> str | None:
+    try:
+        return shutil.which(cmd)
+    except Exception:
+        return None
+
+def _find_camera_cmd() -> list[str] | None:
+    """
+    Return argv list for the camera capture command, or None if none found.
+    Prefer rpicam-still; fallback to libcamera-still.
+    Allow override with env CAMERA_CMD.
+    """
+    forced = os.environ.get("CAMERA_CMD")
+    if forced:
+        return [forced]
+    rp = _which("rpicam-still")
+    if rp:
+        return [rp]
+    lc = _which("libcamera-still")
+    if lc:
+        return [lc]
+    return None
+
 # ---------------------------------------------------------------------
 # Page routes
 # ---------------------------------------------------------------------
@@ -130,7 +134,7 @@ def cooling():
 
 @app.get("/viewer")
 def viewer():
-    # Optional: accept ?obj=<url> to preload a model in your viewer
+    # Optional: accept ?obj=<url> to preload a model
     return render_template("view3d.html")
 
 @app.get("/generate")
@@ -219,30 +223,28 @@ LAST_CAPTURE: Dict[str, str | None] = {"path": None}
 @app.route("/take-photo", methods=["POST", "GET"])
 def take_photo():
     """
-    POST: take a new picture with rpicam-still, return JSON {ok, filename, url}
-    GET:  return the last picture (for compatibility)
+    POST: take a new picture with rpicam-still/libcamera-still, return JSON {ok, filename, url}
+    GET : return the last picture (for compatibility)
     """
     if request.method == "POST":
+        cam = _find_camera_cmd()
+        if not cam:
+            return jsonify({"ok": False, "error": "No camera tool. Install rpicam-still or libcamera-still."}), 500
+
         fname = f"capture_{uuid.uuid4().hex[:8]}.jpg"
         fpath = CAP_DIR / fname
-        
-        
-        cmd = [
-    str(DECA_PYTHON),
-    str(DECA_REPO / "demos" / "demo_reconstruct.py"),
-    "-i", str(img_path),                       # your input file (or folder)
-    "--rasterizer_type=pytorch3d",
-    "--saveDepth", "True",
-    "--saveObj", "True"
-]
+
+        argv = cam + ["-o", str(fpath), "-t", "1000", "-n", "--width", "1024", "--height", "1024"]
         try:
-            subprocess.run(cmd, check=True, timeout=20)
-        except FileNotFoundError:
-            return ("rpicam-still not found. Install libcamera-apps.", 500)
+            subprocess.run(argv, check=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            return jsonify({"ok": False, "error": "Camera timed out"}), 500
         except subprocess.CalledProcessError as e:
-            return (f"Camera command failed: {e}", 500)
+            return jsonify({"ok": False, "error": f"Camera failed: {e}"}), 500
+        except FileNotFoundError:
+            return jsonify({"ok": False, "error": "Camera binary not found"}), 500
         except Exception as e:
-            return (f"Camera error: {e}", 500)
+            return jsonify({"ok": False, "error": str(e)}), 500
 
         LAST_CAPTURE["path"] = str(fpath)
         url = f"{MODEL_BASE_URL}/{str(fpath).lstrip('/')}"
@@ -279,6 +281,72 @@ def gen3d_upload():
     url = f"{MODEL_BASE_URL}/{str(dest).lstrip('/')}"
     return jsonify({"ok": True, "filename": fname, "url": url})
 
+def _run_deca_job(job_id: str, image_path: Path, out_dir: Path, log_path: Path):
+    """
+    Prepare DECA input folder, run demo_reconstruct.py with correct args, copy results to out_dir.
+    """
+    try:
+        # Prepare per-job input & results under DECA repo (matches demo script's expectations)
+        examples = DECA_REPO / "TestSamples" / "examples"
+        in_dir   = examples / job_id
+        res_root = examples / "results"
+        res_dir  = res_root / job_id
+        in_dir.mkdir(parents=True, exist_ok=True)
+        res_dir.mkdir(parents=True, exist_ok=True)
+
+        # Copy the image into DECA input folder
+        shutil.copy2(image_path, in_dir / image_path.name)
+
+        # Build correct DECA command: -i <inputpath>  -s <savefolder>
+        cmd = [
+            str(DECA_PYTHON),
+            str(DECA_SCRIPT),
+            "-i", str(in_dir),
+            "-s", str(res_root),
+            "--device", "cpu",
+            "--rasterizer_type", "pytorch3d",
+            "--saveObj",   "True",
+            "--saveDepth", "True",
+            "--saveImages","True",
+            "--saveVis",   "True",
+            "--extractTex","True",
+            "--useTex",    "False",
+        ]
+
+        with open(log_path, "w") as logf:
+            proc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, cwd=str(DECA_REPO))
+
+        # Copy results to our OUT_DIR/<job_id>
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if res_dir.exists():
+            for p in res_dir.glob("*"):
+                try:
+                    if p.is_file():
+                        shutil.copy2(p, out_dir / p.name)
+                    elif p.is_dir():
+                        target = out_dir / p.name
+                        if target.exists():
+                            shutil.rmtree(target)
+                        shutil.copytree(p, target)
+                except Exception:
+                    pass
+
+        # Final state
+        obj_exists = any(out_dir.glob("*.obj")) or any(out_dir.glob("**/*.obj"))
+        if obj_exists and proc.returncode == 0:
+            JOBS[job_id]["state"] = "done"
+            JOBS[job_id]["progress"] = 100
+            JOBS[job_id]["finished_at"] = time.time()
+        else:
+            JOBS[job_id]["state"] = "error"
+            JOBS[job_id]["progress"] = 100
+            JOBS[job_id]["error"] = "DECA finished without OBJ (see run.log)."
+
+    except Exception as e:
+        JOBS[job_id]["state"] = "error"
+        JOBS[job_id]["progress"] = 100
+        JOBS[job_id]["error"] = f"Worker failed: {e}"
+
 @app.post("/gen3d/start")
 def gen3d_start():
     data = request.get_json(force=True, silent=False) or {}
@@ -287,7 +355,6 @@ def gen3d_start():
         return ("No image_url", 400)
 
     # Convert /external/... URL back to absolute path
-    # e.g. /external/home/fabless/UI/work/captures/xxx.jpg
     abs_path = Path("/" + image_url.replace("/external/", ""))
     if not abs_path.exists():
         return (f"Image not found: {abs_path}", 404)
@@ -300,36 +367,26 @@ def gen3d_start():
 
     job_id = uuid.uuid4().hex[:8]
     out_dir = OUT_DIR / job_id
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     log_path = out_dir / "run.log"
-    # Build command
-    cmd = [
-        str(DECA_PYTHON),
-        str(DECA_SCRIPT),
-        "--input", str(abs_path),
-        "--output", str(out_dir),
-        "--saveObj", "--saveTex", "--saveDepth"
-    ]
-
-    # Launch detached so request returns immediately
-    with open(log_path, "w") as logf:
-        subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     JOBS[job_id] = {
         "id": job_id,
         "image_path": str(abs_path),
         "out_dir": str(out_dir),
         "log_path": str(log_path),
-        "obj_path": None,
-        "mtl_path": None,
-        "tex_path": None,
         "state": "running",
         "progress": 5,
         "started_at": time.time(),
         "finished_at": None,
         "error": None,
     }
+
+    # Run DECA in a worker thread
+    threading.Thread(
+        target=_run_deca_job, args=(job_id, abs_path, out_dir, log_path), daemon=True
+    ).start()
+
     return jsonify({"ok": True, "job_id": job_id})
 
 @app.get("/gen3d/status")
@@ -341,40 +398,13 @@ def gen3d_status():
     j = JOBS[job_id]
     out_dir = Path(j["out_dir"])
 
-    # progress heuristics: look for files
-    obj = next(out_dir.glob("*.obj"), None)
-    mtl = next(out_dir.glob("*.mtl"), None)
-    tex = next(out_dir.glob("*.png"), None)
-
-    # Update job info
-    if obj:
-        j["obj_path"] = str(obj)
-    if mtl:
-        j["mtl_path"] = str(mtl)
-    if tex:
-        j["tex_path"] = str(tex)
-
-    # If obj exists, consider done
-    if obj and obj.exists():
+    obj = next(out_dir.glob("*.obj"), None) or next(out_dir.glob("**/*.obj"), None)
+    if obj and j["state"] != "done":
         j["state"] = "done"
         j["progress"] = 100
         j["finished_at"] = j.get("finished_at") or time.time()
 
-    # If process crashed, mark error (simple check: log contains 'Traceback')
-    try:
-        log_text = Path(j["log_path"]).read_text(errors="ignore")[-4000:]
-        if "Traceback (most recent call last)" in log_text and j["state"] != "done":
-            j["state"] = "error"
-            j["error"] = "DECA crashed (see run.log)"
-            j["progress"] = 100
-    except Exception:
-        pass
-
-    # Build URLs for viewer
-    def as_url(p: Path | None) -> str | None:
-        return f"/gen3d/out/{job_id}/{p.name}" if p else None
-
-    obj_url = as_url(obj) if obj else None
+    obj_url = f"/gen3d/out/{job_id}/{obj.name}" if obj else None
     out_url = f"/gen3d/out/{job_id}/"
 
     return jsonify({
@@ -393,7 +423,6 @@ def gen3d_out(job_id: str, filename: str | None = None):
         abort(404)
     base = Path(JOBS[job_id]["out_dir"])
     if not filename:
-        # simple index
         files = [p.name for p in sorted(base.glob("*"))]
         return jsonify({"job": job_id, "files": files})
     p = base / filename
@@ -405,5 +434,5 @@ def gen3d_out(job_id: str, filename: str | None = None):
 # Main
 # ---------------------------------------------------------------------
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "7445"))
+    port = int(os.environ.get("PORT", "7446"))
     app.run(host="0.0.0.0", port=port, debug=False)
