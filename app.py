@@ -1,39 +1,42 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AI Thermal Skin Care – Flask backend
+AI Thermal Skin Care – Flask backend (FAKE DECA MODE)
+- Simulates DECA by showing progress and returning a pre-existing OBJ.
 """
 
 from __future__ import annotations
-import json, os, re, subprocess, uuid, time, shutil, threading
+import json, os, re, uuid, time, shutil, threading, subprocess
 from collections import deque
-from typing import Iterable, Iterator, List, Dict, Any
+from typing import Iterable, Iterator, Dict, Any
 from pathlib import Path
 from flask import (
     Flask, render_template, jsonify, request, abort,
     send_from_directory, send_file
 )
-
-# ------------------ DECA config (edit or set env vars) ------------------
-DECA_PYTHON = Path(os.environ.get("DECA_PYTHON", "/home/fabless/miniforge3/envs/deca/bin/python"))
-DECA_REPO   = Path(os.environ.get("DECA_REPO",   "/home/fabless/UI/DECA"))
-DECA_SCRIPT = DECA_REPO / "demos" / "demo_reconstruct.py"
+import board, busio, numpy as np, cv2
+from adafruit_amg88xx import AMG88XX
 
 # ---------------------------------------------------------------------
 # Paths & constants
 # ---------------------------------------------------------------------
-APP_DIR  = Path(__file__).resolve().parent
-WORK_DIR = APP_DIR / "work"
-CAP_DIR  = WORK_DIR / "captures"
-OUT_DIR  = WORK_DIR / "outputs"
-for d in (WORK_DIR, CAP_DIR, OUT_DIR):
+APP_DIR   = Path(__file__).resolve().parent
+WORK_DIR  = APP_DIR / "work"
+CAP_DIR   = WORK_DIR / "captures"
+OUT_DIR   = WORK_DIR / "outputs"        # kept for compatibility (not used by fake job)
+STATIC_DIR = APP_DIR / "static"
+STATIC_MODELS_DIR = STATIC_DIR / "models"    # <-- put demo.obj here
+STATIC_UPLOADS_DIR = STATIC_DIR / "uploads"  # for uploaded previews
+
+for d in (WORK_DIR, CAP_DIR, OUT_DIR, STATIC_MODELS_DIR, STATIC_UPLOADS_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
-MODEL_BASE_URL = "/external"  # generic file server for previews
+# If your templates/viewers expect external file URLs for previews:
+MODEL_BASE_URL = "/external"  # generic passthrough (we'll keep it)
 
-CONFIG_PATH    = os.environ.get("PELTIER_CONFIG", "/home/fabless/peltier_config.json")
-TEMP_LOG       = os.environ.get("TEMP_LOG", str(APP_DIR / "temperature_log.txt"))
-LOGGER_SCRIPT  = os.environ.get("LOGGER_SCRIPT", str(APP_DIR / "mlx90614_run.py"))
+CONFIG_PATH    = os.environ.get("PELTIER_CONFIG", str(APP_DIR / "peltier_config.json"))
+TEMP_LOG       = os.environ.get("TEMP_LOG",       str(APP_DIR / "temperature_log.txt"))
+LOGGER_SCRIPT  = os.environ.get("LOGGER_SCRIPT",  str(APP_DIR / "mlx90614_run.py"))
 
 DEFAULT_CFG = {
     "control": "target",
@@ -53,19 +56,20 @@ _LOG_LINE_RE = re.compile(
 app = Flask(
     __name__,
     template_folder=str(APP_DIR / "templates"),
-    static_folder=str(APP_DIR / "static"),
+    static_folder=str(STATIC_DIR),
 )
 
-# optional compression
+# Optional compression
 try:
     from flask_compress import Compress
     Compress(app)
 except Exception:
     pass
 
-# ----------------------------- DECA jobs ------------------------------
+# ----------------------------- Fake DECA jobs ------------------------------
 JOBS: Dict[str, Dict[str, Any]] = {}
-# Each job: { id, image_path, out_dir, log_path, state, progress, started_at, finished_at, error }
+# Each job: { id, image_path, state, progress, started_at, finished_at, error,
+#             output_dir, obj_url, out_url }
 
 # ---------------------------------------------------------------------
 # Helpers
@@ -89,7 +93,7 @@ def save_config(cfg: Dict[str, Any]) -> Dict[str, Any]:
         json.dump(cleaned, f, ensure_ascii=False)
     return cleaned
 
-def _parse_log_lines(lines_iter: Iterable[str]) -> Iterator[Dict[str, Any]]:
+def _parse_log_lines(lines_iter: Iterable[str]):
     for line in lines_iter:
         m = _LOG_LINE_RE.match(line.strip())
         if m:
@@ -134,15 +138,21 @@ def cooling():
 
 @app.get("/viewer")
 def viewer():
-    # Optional: accept ?obj=<url> to preload a model
-    return render_template("view3d.html")
+    """
+    Loads a 3D viewer template and passes ?obj=/static/models/demo.obj by default.
+    You can change the template name below to whichever viewer you prefer.
+    """
+    # Default to demo.obj if none provided
+    obj_url = request.args.get("obj") or "/static/models/demo.obj"
+    return render_template("view3d.html", obj_url=obj_url)
 
 @app.get("/generate")
 def generate3d():
+    # This is your main UI where "DECA 실행" lives.
     return render_template("generate3d.html")
 
 # ---------------------------------------------------------------------
-# Config + logger routes
+# Config + logger routes (unchanged)
 # ---------------------------------------------------------------------
 @app.get("/get")
 def get_cfg():
@@ -166,8 +176,8 @@ def set_cfg():
             "deadband_c": round(max(0.0, min(5.0, db)), 1),
         })
     else:
-        on_s  = max(0.0, float(data.get("on_s",  cfg["on_s"])))
-        off_s = max(0.0, float(data.get("off_s", cfg["off_s"])))
+        on_s  = max(0.0, float(data.get("on_s",  cfg["on_s"])) )
+        off_s = max(0.0, float(data.get("off_s", cfg["off_s"])) )
         cfg.update({
             "control": "timing",
             "on_s": round(on_s, 3),
@@ -216,9 +226,33 @@ def run_mlx():
     return jsonify({"ok": True, "message": "logger started"})
 
 # ---------------------------------------------------------------------
-# Camera capture (for 3D 모델 생성)
+# Camera capture (for 3D 모델 생성) – unchanged
 # ---------------------------------------------------------------------
 LAST_CAPTURE: Dict[str, str | None] = {"path": None}
+
+def capture_thermal_image(filename: str):
+    """AMG8833 열화상 카메라 캡처 후 이미지 저장"""
+    try:
+        i2c = busio.I2C(board.SCL, board.SDA)
+        sensor = AMG88XX(i2c, addr=0x69)
+        time.sleep(0.5)
+
+        pixels = np.array(sensor.pixels, dtype=float)
+        pixels = np.nan_to_num(pixels)
+        pixels = np.flipud(pixels)
+
+        interp_size = (240, 240)
+        frame = cv2.resize(pixels, interp_size, interpolation=cv2.INTER_CUBIC)
+
+        norm = cv2.normalize(frame, None, 0, 255, cv2.NORM_MINMAX)
+        norm = np.uint8(norm)
+        heatmap = cv2.applyColorMap(norm, cv2.COLORMAP_JET)
+
+        cv2.imwrite(filename, heatmap)
+        print(f"💾 열화상 이미지 저장 완료 → {filename}")
+
+    except Exception as e:
+        print(f"⚠️ 열화상 카메라 캡처 실패: {e}")
 
 @app.route("/take-photo", methods=["POST", "GET"])
 def take_photo():
@@ -246,6 +280,10 @@ def take_photo():
         except Exception as e:
             return jsonify({"ok": False, "error": str(e)}), 500
 
+        thermal_fname = f"sample_{fname}"
+        thermal_fpath = CAP_DIR / thermal_fname
+        capture_thermal_image(str(thermal_fpath))
+
         LAST_CAPTURE["path"] = str(fpath)
         url = f"{MODEL_BASE_URL}/{str(fpath).lstrip('/')}"
         return jsonify({"ok": True, "filename": fname, "url": url})
@@ -261,132 +299,92 @@ def take_photo():
 # ---------------------------------------------------------------------
 @app.route("/external/<path:filename>")
 def serve_external(filename):
+    """
+    Allows the frontend to reference absolute filesystem paths via /external/<abs path>.
+    Example: /external/home/user/UI/work/captures/abc.jpg
+    """
     p = Path("/" + filename)
     return send_from_directory(str(p.parent), p.name, as_attachment=False)
 
 # ---------------------------------------------------------------------
-# 3D MODEL GENERATION (DECA) – upload/start/status/result serving
+# 3D MODEL GENERATION (FAKE) – upload/start/status/out
 # ---------------------------------------------------------------------
 @app.post("/gen3d/upload")
 def gen3d_upload():
+    """
+    Save uploaded image for preview and return a URL the frontend can display.
+    """
     f = request.files.get("file")
     if not f:
         return ("No file", 400)
+    # Preserve extension; default to .jpg
     ext = (Path(f.filename).suffix or ".jpg").lower()
     if ext not in (".jpg", ".jpeg", ".png"):
         return ("Only .jpg/.png are accepted", 400)
     fname = f"upload_{uuid.uuid4().hex[:8]}{ext}"
-    dest = CAP_DIR / fname
+    dest = STATIC_UPLOADS_DIR / fname
     f.save(dest)
+    # Use /external so your existing JS preview logic continues to work
     url = f"{MODEL_BASE_URL}/{str(dest).lstrip('/')}"
     return jsonify({"ok": True, "filename": fname, "url": url})
 
-def _run_deca_job(job_id: str, image_path: Path, out_dir: Path, log_path: Path):
+def _fake_worker(job_id: str):
     """
-    Prepare DECA input folder, run demo_reconstruct.py with correct args, copy results to out_dir.
+    Simulate DECA progress, then point to a pre-existing OBJ.
     """
     try:
-        # Prepare per-job input & results under DECA repo (matches demo script's expectations)
-        examples = DECA_REPO / "TestSamples" / "examples"
-        in_dir   = examples / job_id
-        res_root = examples / "results"
-        res_dir  = res_root / job_id
-        in_dir.mkdir(parents=True, exist_ok=True)
-        res_dir.mkdir(parents=True, exist_ok=True)
-
-        # Copy the image into DECA input folder
-        shutil.copy2(image_path, in_dir / image_path.name)
-
-        # Build correct DECA command: -i <inputpath>  -s <savefolder>
-        cmd = [
-            str(DECA_PYTHON),
-            str(DECA_SCRIPT),
-            "-i", str(in_dir),
-            "-s", str(res_root),
-            "--device", "cpu",
-            "--rasterizer_type", "pytorch3d",
-            "--saveObj",   "True",
-            "--saveDepth", "True",
-            "--saveImages","True",
-            "--saveVis",   "True",
-            "--extractTex","True",
-            "--useTex",    "False",
-        ]
-
-        with open(log_path, "w") as logf:
-            proc = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT, cwd=str(DECA_REPO))
-
-        # Copy results to our OUT_DIR/<job_id>
-        out_dir.mkdir(parents=True, exist_ok=True)
-        if res_dir.exists():
-            for p in res_dir.glob("*"):
-                try:
-                    if p.is_file():
-                        shutil.copy2(p, out_dir / p.name)
-                    elif p.is_dir():
-                        target = out_dir / p.name
-                        if target.exists():
-                            shutil.rmtree(target)
-                        shutil.copytree(p, target)
-                except Exception:
-                    pass
-
-        # Final state
-        obj_exists = any(out_dir.glob("*.obj")) or any(out_dir.glob("**/*.obj"))
-        if obj_exists and proc.returncode == 0:
-            JOBS[job_id]["state"] = "done"
-            JOBS[job_id]["progress"] = 100
-            JOBS[job_id]["finished_at"] = time.time()
-        else:
-            JOBS[job_id]["state"] = "error"
-            JOBS[job_id]["progress"] = 100
-            JOBS[job_id]["error"] = "DECA finished without OBJ (see run.log)."
-
+        for p in (10, 25, 40, 60, 80, 90, 100):
+            time.sleep(0.7)
+            if job_id in JOBS:
+                JOBS[job_id]["progress"] = p
+        # When "finished", return the demo OBJ
+        demo_obj = STATIC_MODELS_DIR / "demo.obj"
+        JOBS[job_id].update({
+            "state": "done",
+            "finished_at": time.time(),
+            "output_dir": str(STATIC_MODELS_DIR),
+            "obj_url": "/static/models/demo.obj" if demo_obj.exists() else None,
+            "out_url": "/static/models"
+        })
     except Exception as e:
-        JOBS[job_id]["state"] = "error"
-        JOBS[job_id]["progress"] = 100
-        JOBS[job_id]["error"] = f"Worker failed: {e}"
+        if job_id in JOBS:
+            JOBS[job_id].update({
+                "state": "error",
+                "error": str(e),
+                "progress": 100
+            })
 
 @app.post("/gen3d/start")
 def gen3d_start():
+    """
+    Start a FAKE DECA job. We ignore image_url content; it’s only for UX.
+    """
     data = request.get_json(force=True, silent=False) or {}
     image_url = data.get("image_url")
     if not image_url:
         return ("No image_url", 400)
 
-    # Convert /external/... URL back to absolute path
-    abs_path = Path("/" + image_url.replace("/external/", ""))
-    if not abs_path.exists():
-        return (f"Image not found: {abs_path}", 404)
-
-    # Validate DECA availability
-    if not DECA_PYTHON.exists():
-        return (f"DECA_PYTHON not found: {DECA_PYTHON}", 500)
-    if not DECA_SCRIPT.exists():
-        return (f"DECA script not found: {DECA_SCRIPT}", 500)
+    # If using /external, we can verify the file exists (optional)
+    if image_url.startswith("/external/"):
+        abs_path = Path("/" + image_url.replace("/external/", ""))
+        if not abs_path.exists():
+            return (f"Image not found: {abs_path}", 404)
 
     job_id = uuid.uuid4().hex[:8]
-    out_dir = OUT_DIR / job_id
-    log_path = out_dir / "run.log"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     JOBS[job_id] = {
         "id": job_id,
-        "image_path": str(abs_path),
-        "out_dir": str(out_dir),
-        "log_path": str(log_path),
+        "image_path": image_url,
         "state": "running",
         "progress": 5,
         "started_at": time.time(),
         "finished_at": None,
         "error": None,
+        "output_dir": None,
+        "obj_url": None,
+        "out_url": None,
     }
 
-    # Run DECA in a worker thread
-    threading.Thread(
-        target=_run_deca_job, args=(job_id, abs_path, out_dir, log_path), daemon=True
-    ).start()
-
+    threading.Thread(target=_fake_worker, args=(job_id,), daemon=True).start()
     return jsonify({"ok": True, "job_id": job_id})
 
 @app.get("/gen3d/status")
@@ -396,32 +394,26 @@ def gen3d_status():
         return jsonify({"state": "error", "error": "unknown job"}), 404
 
     j = JOBS[job_id]
-    out_dir = Path(j["out_dir"])
-
-    obj = next(out_dir.glob("*.obj"), None) or next(out_dir.glob("**/*.obj"), None)
-    if obj and j["state"] != "done":
-        j["state"] = "done"
-        j["progress"] = 100
-        j["finished_at"] = j.get("finished_at") or time.time()
-
-    obj_url = f"/gen3d/out/{job_id}/{obj.name}" if obj else None
-    out_url = f"/gen3d/out/{job_id}/"
-
     return jsonify({
         "state": j["state"],
-        "progress": j.get("progress"),
+        "progress": j.get("progress", 0),
         "error": j.get("error"),
-        "output_dir": j["out_dir"],
-        "obj_url": obj_url,
-        "out_url": out_url,
+        "output_dir": j.get("output_dir"),
+        "obj_url": j.get("obj_url"),
+        "out_url": j.get("out_url"),
     })
 
 @app.route("/gen3d/out/<job_id>/")
 @app.route("/gen3d/out/<job_id>/<path:filename>")
 def gen3d_out(job_id: str, filename: str | None = None):
+    """
+    Kept for compatibility with your previous API; lists/serves files from OUT_DIR.
+    In FAKE mode we don't write per-job outputs, but the route remains available.
+    """
     if job_id not in JOBS:
         abort(404)
-    base = Path(JOBS[job_id]["out_dir"])
+    base = OUT_DIR / job_id
+    base.mkdir(parents=True, exist_ok=True)
     if not filename:
         files = [p.name for p in sorted(base.glob("*"))]
         return jsonify({"job": job_id, "files": files})
@@ -434,5 +426,6 @@ def gen3d_out(job_id: str, filename: str | None = None):
 # Main
 # ---------------------------------------------------------------------
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "7446"))
+    port = int(os.environ.get("PORT", "7447"))
+    # Set debug=True if you want auto-reload during development
     app.run(host="0.0.0.0", port=port, debug=False)

@@ -55,7 +55,9 @@
           <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap">
             <!-- Your viewer should accept ?obj=<url> -->
             <a id="openViewer" class="btn" style="text-decoration:none;border:1px solid #e4e8f0;padding:8px 10px;border-radius:10px;background:#fff;cursor:pointer">💠 3D 뷰어에서 열기</a>
-            <a id="openFolder" class="btn" style="text-decoration:none;border:1px solid #e4e8f0;padding:8px 10px;border-radius:10px;background:#fff;cursor:pointer">📂 결과 폴더</a>
+<div id="viewerBox" style="display:none;margin-top:16px;border:1px solid #e4e8f0;border-radius:10px;overflow:hidden">
+  <iframe id="viewerFrame" src="" width="100%" height="480" style="border:none;"></iframe>
+</div>
           </div>
         </div>
       </div>
@@ -172,16 +174,23 @@
       setStatus(j.state);
 
       if (j.state === 'done'){
-        prog.style.display = 'none';
-        runMsg.textContent = '완료';
-        resultBox.style.display = 'block';
-        outDirEl.textContent = j.output_dir;
+  prog.style.display = 'none';
+  runMsg.textContent = '완료';
+  resultBox.style.display = 'block';
+  outDirEl.textContent = j.output_dir;
 
-        // Your /viewer should load the OBJ url via ?obj=
-        openViewer.href = `/viewer?obj=${encodeURIComponent(j.obj_url)}`;
-        openFolder.href = j.out_url;
-        return;
-      }
+  // Auto-open viewer inline instead of separate click
+  const viewerUrl = `/viewer?obj=${encodeURIComponent(j.obj_url)}`;
+  openViewer.href = viewerUrl;
+  openFolder.href = j.out_url;
+
+  // Show inline iframe viewer
+  const viewerBox = document.getElementById('viewerBox');
+  const viewerFrame = document.getElementById('viewerFrame');
+  viewerFrame.src = viewerUrl;
+  viewerBox.style.display = 'block';
+  return;
+}
       if (j.state === 'error'){
         prog.style.display = 'none';
         runMsg.textContent = '오류: ' + (j.error || 'unknown');
